@@ -1,0 +1,5 @@
+edge-tts>=6.1.12
+opencv-python-headless>=4.9.0
+Pillow>=10.0.0
+# Opsional untuk fallback offline jika tanpa internet:
+# pyttsx3>=2.90
