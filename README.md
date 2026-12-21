@@ -18,6 +18,21 @@ Aplikasi desktop ringan untuk memasukkan video, mengetik subtitle pada detik ter
    - **`SubVoiceStudio-Linux`** → ekstrak, beri izin executable sekali (`chmod +x SubVoiceStudio-linux`), lalu klik 2x.
 4. *(Opsional untuk export MP4)*: Jika FFmpeg belum ada di komputer, cukup taruh `ffmpeg.exe` & `ffprobe.exe` di folder yang sama dengan `SubVoiceStudio.exe` (aplikasi otomatis mendeteksi mode portable).
 
+## Kalau Aplikasi Tidak Terbuka / Klik 2x Tidak Respon? (Linux)
+1. **Jalankan dari terminal** untuk melihat pesan error:
+   ```bash
+   cd ~/Downloads   # atau folder tempat binary disimpan
+   ./SubVoiceStudio-linux
+   ```
+2. Binary di-build di **Ubuntu 22.04 (glibc 2.35)** → butuh Linux keluaran 2022 ke atas
+   (Ubuntu/Lubuntu/Debian/Fedora versi baru aman). Jika muncul error
+   `GLIBC_x.xx not found`, artinya versi Linux kamu lebih lama dari 2022 —
+   gunakan cara "Menjalankan Langsung dari Source Code" di bawah.
+3. Pastikan file bisa dieksekusi (sekali saja setelah download/extract):
+   ```bash
+   chmod +x SubVoiceStudio-linux
+   ```
+
 ## Menjalankan Langsung dari Source Code
 - **Windows 11**: Klik dua kali `run_windows.bat`
 - **Lubuntu / Linux**:
