@@ -1113,6 +1113,9 @@ class SubVoiceApp(tk.Tk):
         self.var_status.set(f"Proyek disimpan: {path}")
 
     def load_project(self) -> None:
+        if self.busy or self._loading_video:
+            messagebox.showinfo("Tunggu", "Aplikasi sedang memproses. Tunggu sampai selesai.")
+            return
         path = filedialog.askopenfilename(
             title="Buka Proyek SubVoice",
             filetypes=[("Proyek SubVoice", "*.json")],
@@ -1121,14 +1124,8 @@ class SubVoiceApp(tk.Tk):
             return
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8"))
-            self.video_path = data.get("video_path", "")
-            if self.video_path and Path(self.video_path).exists():
-                self._open_video_capture(self.video_path)
-                self.var_video_label.set(f"{Path(self.video_path).name} ({format_mmss(self.video_duration)})")
-            else:
-                self.var_video_label.set("Video tidak ditemukan — silakan pilih ulang")
-
-            self.cues = [
+            loaded_video = data.get("video_path", "")
+            cues = [
                 SubtitleCue(
                     start_sec=float(item["start_sec"]),
                     text=item["text"],
@@ -1139,8 +1136,17 @@ class SubVoiceApp(tk.Tk):
                 )
                 for item in data.get("cues", [])
             ]
+            self.cues = cues
             self._refresh_tree()
-            self.var_status.set(f"Proyek dimuat: {Path(path).name} ({len(self.cues)} baris)")
+
+            if loaded_video and Path(loaded_video).exists():
+                self._open_video_capture_async(loaded_video)
+                # status/label video akan di-update oleh loader async saat selesai
+                self.var_status.set(f"Proyek dimuat ({len(self.cues)} baris). Memuat video...")
+            else:
+                self.video_path = loaded_video or ""
+                self.var_video_label.set("Video tidak ditemukan — silakan pilih ulang")
+                self.var_status.set(f"Proyek dimuat: {Path(path).name} ({len(self.cues)} baris)")
         except Exception as exc:
             messagebox.showerror("Gagal Membuka Proyek", str(exc))
 
