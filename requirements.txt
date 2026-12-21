@@ -1,5 +1,7 @@
 edge-tts>=6.1.12
-opencv-python-headless>=4.9.0
+# cv2 5.1.x bisa deadlock (seek/read) pada video H264 tertentu → app macet.
+# Pin ke 5.0.x yang teruji stabil.
+opencv-python-headless>=4.9.0,<5.1
 Pillow>=10.0.0
 # Opsional untuk fallback offline jika tanpa internet:
 # pyttsx3>=2.90

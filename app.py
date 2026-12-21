@@ -80,6 +80,7 @@ class SubVoiceApp(tk.Tk):
 
         # State Live Video Preview
         self.cap = None
+        self._cap_last_frame: int = -1  # frame decoder terakhir; -1 = belum ada
         self.is_playing: bool = False
         self.current_sec: float = 0.0
         self.play_start_wall: float = 0.0
@@ -539,6 +540,7 @@ class SubVoiceApp(tk.Tk):
             return
 
         self.cap = cap
+        self._cap_last_frame = -1
         fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         self.video_fps = fps if fps > 0 else 25.0
@@ -568,10 +570,16 @@ class SubVoiceApp(tk.Tk):
         if self.video_total_frames > 0:
             frame_idx = max(0, min(frame_idx, self.video_total_frames - 1))
 
-        self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        # Baca frame secara sekuensial; seek HANYA saat posisi melompat
+        # (slider, lompat ke cue, dll). Seek berulang di setiap render terbukti
+        # bisa deadlock pada cv2 5.1.x + video H264 tertentu: preview blank,
+        # UI macet, dan aplikasi tidak bisa ditutup.
+        if frame_idx != self._cap_last_frame + 1:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
         ok, frame = self.cap.read()
         if not ok or frame is None:
             return
+        self._cap_last_frame = frame_idx
 
         frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         cw = max(self.preview_canvas.winfo_width(), 320)
@@ -1041,10 +1049,29 @@ class SubVoiceApp(tk.Tk):
         messagebox.showerror(title, message)
 
     def _on_close(self) -> None:
-        self.stop_playback()
-        if self.cap is not None:
-            self.cap.release()
-        self.destroy()
+        # Matikan playback & timer TANPA me-render frame lagi.
+        # (stop_playback() memanggil _render_current_frame() → cap.read() —
+        #  jika decoder bermasalah, read() bisa macet dan aplikasi tidak
+        #  mau ditutup. Saat close, render tidak diperlukan lagi.)
+        self.is_playing = False
+        if self._after_id:
+            try:
+                self.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+        self._stop_active_audio()
+
+        cap, self.cap = self.cap, None
+        if cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
 
 
 def main() -> None:
