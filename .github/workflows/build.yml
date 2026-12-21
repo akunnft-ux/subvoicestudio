@@ -24,7 +24,10 @@ jobs:
 
       - name: Build SubVoiceStudio.exe (single-file portable)
         run: |
-          pyinstaller --noconfirm --onefile --windowed --name SubVoiceStudio app.py
+          # PIL._tkinter_finder di-import secara lazy oleh PIL.ImageTk. Tanpa
+          # hidden-import ini, ImageTk.PhotoImage gagal di binary → frame pertama
+          # tidak tampil dan state loading tidak pernah selesai (terasa freeze).
+          pyinstaller --noconfirm --onefile --windowed --name SubVoiceStudio --hidden-import PIL._tkinter_finder app.py
 
       - name: Upload Windows EXE artifact
         uses: actions/upload-artifact@v4
@@ -56,7 +59,9 @@ jobs:
 
       - name: Build SubVoiceStudio Linux portable binary
         run: |
-          .venv/bin/pyinstaller --noconfirm --onefile --windowed --name SubVoiceStudio-linux app.py
+          # Lihat catatan di job Windows: wajib sertakan PIL._tkinter_finder agar
+          # ImageTk.PhotoImage tidak gagal saat render frame pertama di binary.
+          .venv/bin/pyinstaller --noconfirm --onefile --windowed --name SubVoiceStudio-linux --hidden-import PIL._tkinter_finder app.py
 
       - name: Smoke test binary di Xvfb (anti-regresi GLIBC)
         run: |

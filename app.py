@@ -80,6 +80,7 @@ class SubVoiceApp(tk.Tk):
         self.work_dir = Path(tempfile.mkdtemp(prefix="subvoice_"))
         self.busy: bool = False
         self._loading_video: bool = False
+        self._preview_broken: bool = False
 
         # State Live Video Preview
         self.cap = None
@@ -566,7 +567,7 @@ class SubVoiceApp(tk.Tk):
 
     def _render_frame_rgb(self, frame_rgb) -> None:
         """Render array frame RGB ke canvas (tanpa baca dari capture)."""
-        if not PREVIEW_AVAILABLE:
+        if not PREVIEW_AVAILABLE or self._preview_broken:
             return
         cw = max(self.preview_canvas.winfo_width(), 320)
         ch = max(self.preview_canvas.winfo_height(), 200)
@@ -576,7 +577,14 @@ class SubVoiceApp(tk.Tk):
         nw, nh = max(1, int(fw * scale)), max(1, int(fh * scale))
 
         img = Image.fromarray(frame_rgb).resize((nw, nh), Image.Resampling.BILINEAR)
-        self.current_photo = ImageTk.PhotoImage(image=img)
+        try:
+            self.current_photo = ImageTk.PhotoImage(image=img)
+        except Exception as exc:
+            # Di binary PyInstaller, PIL._tkinter_finder bisa tidak ikut ter-bundle.
+            # Tandai preview rusak agar tidak melempar error terus-menerus saat play.
+            self._preview_broken = True
+            self._draw_placeholder("Preview tidak tersedia di build ini.")
+            raise
 
         self.preview_canvas.delete("all")
         ox, oy = cw // 2, ch // 2
@@ -841,11 +849,19 @@ class SubVoiceApp(tk.Tk):
                     self.var_seek.set(0.0)
                     self.var_video_label.set(f"{name}  ({format_mmss(self.video_duration)})" if self.video_duration > 0 else name)
                     self._update_clock()
-                    # render frame pertama yang sudah didecode (tanpa cap.read lagi)
-                    self._render_frame_rgb(frame_rgb)
-                    self._set_loading(False, f"Video siap: {name} ({format_mmss(self.video_duration)})", percent=100)
-                    # kembalikan progress ke idle
-                    self.progress.config(mode="indeterminate", maximum=100, value=0)
+                    # Render frame pertama yang sudah didecode (tanpa cap.read lagi).
+                    # Apapun hasil render, state loading WAJIB ditutup — kalau tidak,
+                    # tombol tetap disabled dan app terasa freeze saat buka video.
+                    render_error = ""
+                    try:
+                        self._render_frame_rgb(frame_rgb)
+                    except Exception as exc:
+                        render_error = str(exc)
+                    finally:
+                        self._set_loading(False, f"Video siap: {name} ({format_mmss(self.video_duration)})", percent=100)
+                        self.progress.config(mode="indeterminate", maximum=100, value=0)
+                    if render_error:
+                        self.var_status.set(f"Video siap, tapi preview gagal: {render_error}")
 
                 self.after(0, on_done)
             except Exception as exc:
