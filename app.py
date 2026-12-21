@@ -8,6 +8,8 @@ Siap dijalankan langsung atau di-bundle menjadi EXE/binary portable (klik 2x tan
 
 from __future__ import annotations
 
+from typing import Optional
+
 import json
 import os
 import subprocess
@@ -77,6 +79,7 @@ class SubVoiceApp(tk.Tk):
         self.cues: list[SubtitleCue] = []
         self.work_dir = Path(tempfile.mkdtemp(prefix="subvoice_"))
         self.busy: bool = False
+        self._loading_video: bool = False
 
         # State Live Video Preview
         self.cap = None
@@ -497,17 +500,44 @@ class SubVoiceApp(tk.Tk):
         if warnings:
             self.var_status.set("Catatan: " + " | ".join(warnings))
 
-    def _set_busy(self, busy: bool, message: str = "") -> None:
+    def _set_busy(self, busy: bool, message: str = "", determinate: bool = False) -> None:
         self.busy = busy
         state = "disabled" if busy else "normal"
         self.btn_add.config(state=state)
         self.btn_export.config(state=state)
+        self.btn_play.config(state=state)
         if busy:
-            self.progress.start(12)
+            if determinate:
+                self.progress.stop()
+                self.progress.config(mode="determinate", maximum=100, value=0)
+            else:
+                self.progress.config(mode="indeterminate", maximum=100)
+                self.progress.start(12)
         else:
             self.progress.stop()
+            self.progress.config(mode="indeterminate", maximum=100, value=0)
         if message:
             self.var_status.set(message)
+
+    def _set_loading(self, loading: bool, message: str = "", percent: Optional[float] = None) -> None:
+        """State khusus saat memuat video (UI tetap responsif, tapi aksi dibatasi)."""
+        self._loading_video = loading
+        state = "disabled" if loading else "normal"
+        self.btn_add.config(state=state)
+        self.btn_export.config(state=state)
+        self.btn_play.config(state=state)
+        if loading:
+            self.progress.stop()
+            self.progress.config(mode="determinate", maximum=100, value=max(0.0, min(100.0, percent or 0.0)))
+        else:
+            # jangan ganggu mode busy lain
+            if not self.busy:
+                self.progress.stop()
+                self.progress.config(mode="indeterminate", maximum=100, value=0)
+        if message:
+            self.var_status.set(message)
+        if loading and percent is not None:
+            self.progress["value"] = max(0.0, min(100.0, percent))
 
     # ---------------- LIVE VIDEO PREVIEW ENGINE ---------------- #
 
@@ -525,36 +555,8 @@ class SubVoiceApp(tk.Tk):
         )
 
     def _open_video_capture(self, path: str) -> None:
-        self.stop_playback()
-        if self.cap is not None:
-            self.cap.release()
-            self.cap = None
-
-        if not PREVIEW_AVAILABLE:
-            self._draw_placeholder("Live preview tidak aktif.\nInstal: pip install opencv-python-headless Pillow")
-            return
-
-        cap = cv2.VideoCapture(path)
-        if not cap.isOpened():
-            self._draw_placeholder("Gagal membuka video untuk live preview.")
-            return
-
-        self.cap = cap
-        self._cap_last_frame = -1
-        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        self.video_fps = fps if fps > 0 else 25.0
-        self.video_total_frames = total_frames
-        if total_frames > 0:
-            self.video_duration = total_frames / self.video_fps
-        else:
-            self.video_duration = get_media_duration(path)
-
-        self.seek_scale.config(to=max(0.1, self.video_duration))
-        self.current_sec = 0.0
-        self.var_seek.set(0.0)
-        self._update_clock()
-        self._render_current_frame()
+        """Wrapper sinkron (dipakai load_project) yang memakai jalur async responsif."""
+        self._open_video_capture_async(path)
 
     def _active_subtitle_at(self, sec: float) -> str:
         for cue in self.cues:
@@ -562,26 +564,10 @@ class SubVoiceApp(tk.Tk):
                 return cue.text.strip()
         return ""
 
-    def _render_current_frame(self) -> None:
-        if self.cap is None or not PREVIEW_AVAILABLE:
+    def _render_frame_rgb(self, frame_rgb) -> None:
+        """Render array frame RGB ke canvas (tanpa baca dari capture)."""
+        if not PREVIEW_AVAILABLE:
             return
-
-        frame_idx = int(round(self.current_sec * self.video_fps))
-        if self.video_total_frames > 0:
-            frame_idx = max(0, min(frame_idx, self.video_total_frames - 1))
-
-        # Baca frame secara sekuensial; seek HANYA saat posisi melompat
-        # (slider, lompat ke cue, dll). Seek berulang di setiap render terbukti
-        # bisa deadlock pada cv2 5.1.x + video H264 tertentu: preview blank,
-        # UI macet, dan aplikasi tidak bisa ditutup.
-        if frame_idx != self._cap_last_frame + 1:
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-        ok, frame = self.cap.read()
-        if not ok or frame is None:
-            return
-        self._cap_last_frame = frame_idx
-
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         cw = max(self.preview_canvas.winfo_width(), 320)
         ch = max(self.preview_canvas.winfo_height(), 200)
 
@@ -625,6 +611,28 @@ class SubVoiceApp(tk.Tk):
                     outline="",
                 )
                 self.preview_canvas.tag_lower(bg_id, text_id)
+
+    def _render_current_frame(self) -> None:
+        if self.cap is None or not PREVIEW_AVAILABLE:
+            return
+
+        frame_idx = int(round(self.current_sec * self.video_fps))
+        if self.video_total_frames > 0:
+            frame_idx = max(0, min(frame_idx, self.video_total_frames - 1))
+
+        # Baca frame secara sekuensial; seek HANYA saat posisi melompat
+        # (slider, lompat ke cue, dll). Seek berulang di setiap render terbukti
+        # bisa deadlock pada cv2 5.1.x + video H264 tertentu: preview blank,
+        # UI macet, dan aplikasi tidak bisa ditutup.
+        if frame_idx != self._cap_last_frame + 1:
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+        ok, frame = self.cap.read()
+        if not ok or frame is None:
+            return
+        self._cap_last_frame = frame_idx
+
+        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        self._render_frame_rgb(frame_rgb)
 
     def _update_clock(self) -> None:
         self.var_clock.set(f"{format_mmss(self.current_sec)} / {format_mmss(self.video_duration)}")
@@ -755,6 +763,9 @@ class SubVoiceApp(tk.Tk):
     # ---------------- FILE & SUBTITLE ACTIONS ---------------- #
 
     def choose_video(self) -> None:
+        if self.busy or self._loading_video:
+            messagebox.showinfo("Tunggu", "Aplikasi sedang memproses. Tunggu sampai selesai.")
+            return
         path = filedialog.askopenfilename(
             title="Pilih File Video",
             filetypes=[
@@ -764,14 +775,92 @@ class SubVoiceApp(tk.Tk):
         )
         if not path:
             return
-        self.video_path = path
-        self._open_video_capture(path)
+        self._open_video_capture_async(path)
+
+    def _open_video_capture_async(self, path: str) -> None:
+        """Muat video di background agar UI tetap responsif."""
         name = Path(path).name
-        if self.video_duration > 0:
-            self.var_video_label.set(f"{name}  ({format_mmss(self.video_duration)})")
-        else:
-            self.var_video_label.set(name)
-        self.var_status.set(f"Video dimuat & siap live preview: {name}")
+        self.video_path = path
+        self.stop_playback()
+        if self.cap is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+            self.cap = None
+        self._cap_last_frame = -1
+        self.current_sec = 0.0
+        self.var_seek.set(0.0)
+        self.video_duration = 0.0
+        self.video_total_frames = 0
+        self._update_clock()
+        self._draw_placeholder(f"Memuat video...\n{name}")
+        self._set_loading(True, f"Memuat video: {name} (0%)", percent=0.0)
+
+        def worker() -> None:
+            try:
+                def report(pct: float, msg: str) -> None:
+                    self.after(0, lambda p=pct, m=msg: self._set_loading(True, m, percent=p))
+
+                report(5, f"Memuat video: {name} (5%) — membuka file...")
+                cap = cv2.VideoCapture(path)
+                if not cap.isOpened():
+                    raise RuntimeError("Gagal membuka video untuk live preview.")
+
+                report(25, f"Memuat video: {name} (25%) — membaca metadata...")
+                fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                fps = fps if fps > 0 else 25.0
+                if total_frames > 0:
+                    duration = total_frames / fps
+                else:
+                    duration = get_media_duration(path)
+
+                report(60, f"Memuat video: {name} (60%) — menyiapkan frame pertama...")
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    cap.release()
+                    raise RuntimeError("Gagal membaca frame pertama video.")
+
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                report(90, f"Memuat video: {name} (90%) — finalisasi preview...")
+
+                def on_done() -> None:
+                    # jika user sudah memilih video lain saat loading, abaikan hasil lama
+                    if self.video_path != path:
+                        cap.release()
+                        return
+                    self.cap = cap
+                    self._cap_last_frame = 0
+                    self.video_fps = fps
+                    self.video_total_frames = total_frames
+                    self.video_duration = duration
+                    self.seek_scale.config(to=max(0.1, self.video_duration))
+                    self.current_sec = 0.0
+                    self.var_seek.set(0.0)
+                    self.var_video_label.set(f"{name}  ({format_mmss(self.video_duration)})" if self.video_duration > 0 else name)
+                    self._update_clock()
+                    # render frame pertama yang sudah didecode (tanpa cap.read lagi)
+                    self._render_frame_rgb(frame_rgb)
+                    self._set_loading(False, f"Video siap: {name} ({format_mmss(self.video_duration)})", percent=100)
+                    # kembalikan progress ke idle
+                    self.progress.config(mode="indeterminate", maximum=100, value=0)
+
+                self.after(0, on_done)
+            except Exception as exc:
+                err = str(exc)
+
+                def on_err() -> None:
+                    if self.video_path == path:
+                        self._set_loading(False, f"Gagal memuat video: {err}", percent=0)
+                        self.progress.config(mode="indeterminate", maximum=100, value=0)
+                        self._draw_placeholder("Gagal membuka video untuk live preview.")
+                        messagebox.showerror("Gagal Memuat Video", err)
+
+                self.after(0, on_err)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _refresh_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
@@ -932,6 +1021,9 @@ class SubVoiceApp(tk.Tk):
     def export_final_video(self) -> None:
         if self.busy:
             return
+        if self._loading_video:
+            messagebox.showinfo("Tunggu", "Video masih dimuat. Tunggu sampai selesai.")
+            return
         if not self.video_path or not Path(self.video_path).exists():
             messagebox.showwarning("Video Belum Dipilih", "Pilih video sumber terlebih dahulu.")
             return
@@ -958,7 +1050,13 @@ class SubVoiceApp(tk.Tk):
             output_srt_also=True,
         )
 
-        self._set_busy(True, "Merender video MP4 dengan suara & subtitle...")
+        self._set_busy(True, "Merender video... 0%", determinate=True)
+
+        def on_progress(percent: float, msg: str) -> None:
+            self.after(0, lambda p=percent, m=msg: (
+                self.progress.config(mode="determinate", maximum=100, value=max(0.0, min(100.0, p))),
+                self.var_status.set(m),
+            ))
 
         def worker() -> None:
             try:
@@ -968,10 +1066,12 @@ class SubVoiceApp(tk.Tk):
                     output_video_path=out_path,
                     options=options,
                     log_cb=lambda msg: self.after(0, lambda m=msg: self.var_status.set(m)),
+                    progress_cb=on_progress,
                 )
 
                 def on_done() -> None:
-                    self._set_busy(False, f"Selesai! Video tersimpan: {Path(vid_out).name}")
+                    self._set_busy(False, f"Selesai! Video tersimpan: {Path(vid_out).name} (100%)")
+                    self.progress.config(mode="determinate", maximum=100, value=100)
                     messagebox.showinfo(
                         "Export Selesai!",
                         f"Video berhasil dibuat dengan subtitle & suara otomatis!\n\n"

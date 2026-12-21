@@ -268,12 +268,113 @@ def build_ffmpeg_command(
     return cmd
 
 
+def _parse_ffmpeg_time_to_seconds(value: str) -> Optional[float]:
+    """Parse waktu FFmpeg (detik.mikro, HH:MM:SS.xx, atau detik) ke float detik."""
+    text = (value or "").strip()
+    if not text or text in {"N/A", "-"}:
+        return None
+    # format HH:MM:SS.micro / HH:MM:SS.ms
+    if ":" in text:
+        parts = text.split(":")
+        try:
+            if len(parts) == 3:
+                h, m, s = parts
+                return int(h) * 3600 + int(m) * 60 + float(s)
+            if len(parts) == 2:
+                m, s = parts
+                return int(m) * 60 + float(s)
+        except ValueError:
+            return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _run_ffmpeg_with_progress(
+    cmd: list[str],
+    total_duration_sec: float,
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> None:
+    """
+    Jalankan FFmpeg sambil membaca progress dari stdout (-progress pipe:1).
+    progress_cb menerima (percent 0-100, pesan).
+    """
+    process = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+    stderr_lines: list[str] = []
+    last_percent = -1.0
+
+    def _emit(percent: float, msg: str) -> None:
+        nonlocal last_percent
+        pct = max(0.0, min(100.0, percent))
+        # hindari update berlebihan
+        if pct < 100.0 and abs(pct - last_percent) < 0.5:
+            return
+        last_percent = pct
+        if progress_cb:
+            progress_cb(pct, msg)
+        elif log_cb:
+            log_cb(msg)
+
+    if progress_cb:
+        progress_cb(0.0, "Menyiapkan render FFmpeg... 0%")
+
+    assert process.stdout is not None
+    for raw_line in process.stdout:
+        line = raw_line.strip()
+        if not line or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+
+        if key in {"out_time_ms", "out_time_us"}:
+            # FFmpeg melaporkan microseconds pada out_time_ms/out_time_us (tergantung build).
+            # Nilai sangat besar => microseconds; kalau kecil => kemungkinan ms.
+            try:
+                raw_num = float(value)
+            except ValueError:
+                continue
+            if raw_num <= 0:
+                continue
+            # heuristik: > 10_000_000 berarti microseconds ( > 10 detik dalam us)
+            seconds = raw_num / 1_000_000.0 if raw_num > 10_000_000 else raw_num / 1000.0
+            if total_duration_sec > 0:
+                pct = min(99.0, (seconds / total_duration_sec) * 100.0)
+                _emit(pct, f"Merender video... {pct:.0f}% ({seconds:.1f}s / {total_duration_sec:.1f}s)")
+        elif key == "out_time":
+            seconds = _parse_ffmpeg_time_to_seconds(value)
+            if seconds is not None and total_duration_sec > 0:
+                pct = min(99.0, (seconds / total_duration_sec) * 100.0)
+                _emit(pct, f"Merender video... {pct:.0f}% ({seconds:.1f}s / {total_duration_sec:.1f}s)")
+        elif key == "progress" and value == "end":
+            _emit(100.0, "Merender video... 100% (finalisasi file)")
+
+    # kumpulkan stderr untuk pesan error
+    if process.stderr is not None:
+        stderr_lines = process.stderr.read().splitlines()
+
+    return_code = process.wait()
+    if return_code != 0:
+        tail = "\n".join(stderr_lines[-15:]) if stderr_lines else "(tidak ada detail error)"
+        raise RuntimeError(f"FFmpeg gagal memproses video:\n{tail}")
+
+
 def export_video(
     video_path: str,
     cues: list[SubtitleCue],
     output_video_path: str,
     options: RenderOptions,
     log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> tuple[str, str]:
     if not find_ffmpeg():
         raise RuntimeError(
@@ -289,7 +390,7 @@ def export_video(
 
     write_srt_file(cues, srt_path)
     if log_cb:
-        log_cb(f"File subtitle dibuat: {srt_path}")
+        log_cb("File subtitle dibuat. Menyiapkan render...")
 
     vid_has_audio = has_audio_stream(video_path)
     cmd = build_ffmpeg_command(
@@ -301,12 +402,24 @@ def export_video(
         video_has_audio=vid_has_audio,
     )
 
+    # sisipkan opsi progress agar bisa hitung persentase
+    # taruh setelah "ffmpeg -y" (index 0: ffmpeg, 1: -y)
+    insert_at = 2 if len(cmd) >= 2 else 1
+    progress_args = ["-progress", "pipe:1", "-nostats"]
+    cmd = cmd[:insert_at] + progress_args + cmd[insert_at:]
+
+    total_duration = get_media_duration(video_path)
+    if total_duration <= 0 and cues:
+        total_duration = max((c.end_sec for c in cues), default=0.0)
+
     if log_cb:
         log_cb("Menjalankan FFmpeg untuk menggabungkan video, suara, dan subtitle...")
 
-    process = subprocess.run(cmd, capture_output=True, text=True)
-    if process.returncode != 0:
-        tail = "\n".join(process.stderr.splitlines()[-15:])
-        raise RuntimeError(f"FFmpeg gagal memproses video:\n{tail}")
+    _run_ffmpeg_with_progress(
+        cmd,
+        total_duration_sec=total_duration,
+        log_cb=log_cb,
+        progress_cb=progress_cb,
+    )
 
     return str(out_video), srt_path
